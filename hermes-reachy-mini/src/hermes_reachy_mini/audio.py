@@ -1,9 +1,10 @@
-"""Audio capture and processing for Reachy Mini."""
+"""Audio capture and wake word detection for Reachy Mini."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections import deque
 from dataclasses import dataclass
 
@@ -75,8 +76,18 @@ class AudioCapture:
         self._close_input_stream()
         logger.info("Audio capture stopped")
 
-    async def capture_utterance(self) -> np.ndarray | None:
-        """Capture a complete utterance (speech followed by silence)."""
+    async def capture_utterance(
+        self,
+        prefill: np.ndarray | None = None,
+    ) -> np.ndarray | None:
+        """Capture a complete utterance (speech followed by silence).
+
+        Args:
+            prefill: Optional audio already captured (e.g. trailing audio from
+                     wake word detection). Prepended to the utterance; if it
+                     contains speech energy the VAD starts in "speech detected"
+                     mode, handling the "wake-word + command in one breath" case.
+        """
         if not self._running:
             return None
 
@@ -88,6 +99,14 @@ class AudioCapture:
         max_frames = int(self.config.max_recording_duration * self.config.sample_rate / chunk_size)
         speech_detected = False
         energy_samples = []
+
+        # Handle prefill from wake word detector (trailing audio)
+        if prefill is not None and len(prefill) > 0:
+            if np.abs(prefill).mean() > self.config.silence_threshold:
+                speech_detected = True
+                logger.info("Speech detected in prefill (wake-word-in-one-breath)")
+            for start in range(0, len(prefill), chunk_size):
+                frames.append(prefill[start: start + chunk_size])
 
         try:
             use_reachy_mic = (
@@ -202,13 +221,175 @@ class AudioCapture:
             self._input_stream = None
 
 
-class WakeWordDetector:
-    """Detects wake word in audio stream."""
+class AudioWakeWordDetector:
+    """Audio-level wake word detection using openwakeword.
 
-    def __init__(self, wake_word: str, threshold: float = 0.8):
+    Streams raw audio in 1280-sample (80ms) chunks through an openwakeword
+    model before any Whisper STT runs. Raises RuntimeError on init if the
+    model cannot be loaded.
+    """
+
+    OWW_CHUNK_SIZE = 1280  # 80ms at 16kHz, required by openwakeword
+
+    def __init__(
+        self,
+        wake_word: str,
+        model_path: str | None = None,
+        threshold: float = 0.5,
+    ):
         self.wake_word = wake_word.lower()
+        self.model_path = model_path
         self.threshold = threshold
+        self._model = None
+        self._model_key: str | None = None
+        self._load_model()
 
-    def detect(self, text: str) -> bool:
-        """Check if wake word is in transcribed text."""
-        return self.wake_word in text.lower()
+    def _load_model(self) -> None:
+        """Load the openwakeword model. Raises RuntimeError on failure."""
+        try:
+            from openwakeword.model import Model
+        except ImportError as e:
+            raise RuntimeError(
+                "openwakeword is not installed. "
+                "Install it with: pip install openwakeword"
+            ) from e
+
+        if self.model_path:
+            # User-supplied custom model (.onnx or .tflite)
+            if not os.path.exists(self.model_path):
+                raise RuntimeError(
+                    f"Wake word model file not found: {self.model_path}"
+                )
+            self._model = Model(
+                wakeword_models=[self.model_path],
+                inference_framework="onnx",
+            )
+            self._model_key = os.path.splitext(os.path.basename(self.model_path))[0]
+        else:
+            # Derive model name from wake word string
+            model_name = self.wake_word.replace(" ", "_").replace("-", "_")
+            try:
+                self._model = Model(
+                    wakeword_models=[model_name],
+                    inference_framework="onnx",
+                )
+                self._model_key = model_name
+            except Exception as e:
+                raise RuntimeError(
+                    f"Could not load openwakeword model '{model_name}' for wake word "
+                    f"'{self.wake_word}'. "
+                    "Use --wake-word-model to specify a custom .onnx model path, "
+                    "or choose a built-in wake word (e.g. ok_jarvis, hey_jarvis, alexa)."
+                ) from e
+
+        logger.info(
+            f"openwakeword model loaded: key={self._model_key!r}, "
+            f"threshold={self.threshold}"
+        )
+
+    async def wait_for_wake_word(self, audio_capture: AudioCapture) -> np.ndarray:
+        """Stream audio until the wake word is detected.
+
+        Returns trailing audio that arrived around the detection point. This
+        may contain the start of a command if the user spoke "wake word +
+        command" in one breath. Pass the returned array as the ``prefill``
+        argument to ``AudioCapture.capture_utterance()`` to handle that case.
+
+        Returns an empty float32 array if the audio capture is stopped before
+        the wake word fires.
+        """
+        # Keep ~2 seconds of trailing audio so we can hand back any command
+        # that was spoken together with the wake word.
+        max_trailing_chunks = int(
+            2.0 * audio_capture.config.sample_rate / self.OWW_CHUNK_SIZE
+        )
+        trailing: deque[np.ndarray] = deque(maxlen=max_trailing_chunks)
+
+        use_reachy_mic = (
+            not audio_capture._use_local_mic
+            and audio_capture.reachy
+            and hasattr(audio_capture.reachy, "media")
+        )
+
+        if use_reachy_mic:
+            audio_capture.reachy.media.start_recording()
+
+        # Accumulate raw samples until we have a full OWW_CHUNK_SIZE block
+        accumulator: list[np.ndarray] = []
+        accumulated_samples = 0
+
+        try:
+            logger.debug(
+                f'Streaming audio for wake word "{self.wake_word}" '
+                "(openwakeword)..."
+            )
+            while audio_capture._running:
+                # Pull a raw chunk from whichever mic source is active
+                if use_reachy_mic:
+                    raw = await asyncio.to_thread(
+                        audio_capture.reachy.media.get_audio_sample
+                    )
+                else:
+                    # 100 ms per read
+                    raw = await audio_capture._read_local_mic(
+                        audio_capture.config.sample_rate // 10
+                    )
+
+                if raw is None:
+                    await asyncio.sleep(0.01)
+                    continue
+
+                if not isinstance(raw, np.ndarray):
+                    raw = (
+                        np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+                        / 32768.0
+                    )
+
+                if raw.ndim == 2:
+                    raw = raw.mean(axis=1)
+
+                # openwakeword expects int16
+                raw_int16 = (raw * 32767).astype(np.int16)
+                accumulator.append(raw_int16)
+                accumulated_samples += len(raw_int16)
+
+                # Process full 1280-sample chunks
+                while accumulated_samples >= self.OWW_CHUNK_SIZE:
+                    combined = np.concatenate(accumulator)
+                    chunk_int16 = combined[: self.OWW_CHUNK_SIZE]
+                    remainder = combined[self.OWW_CHUNK_SIZE :]
+                    accumulator = [remainder] if len(remainder) > 0 else []
+                    accumulated_samples = len(remainder)
+
+                    # Store float32 copy in trailing deque
+                    trailing.append(chunk_int16.astype(np.float32) / 32767.0)
+
+                    prediction = self._model.predict(chunk_int16)
+                    score = prediction.get(self._model_key, 0.0)
+                    if isinstance(score, (list, np.ndarray)):
+                        score = float(score[-1])
+                    else:
+                        score = float(score)
+
+                    if score >= self.threshold:
+                        logger.info(
+                            f"Wake word '{self.wake_word}' detected "
+                            f"(score={score:.3f}, threshold={self.threshold})"
+                        )
+                        trailing_audio = (
+                            np.concatenate(list(trailing))
+                            if trailing
+                            else np.array([], dtype=np.float32)
+                        )
+                        return trailing_audio
+
+                await asyncio.sleep(0.001)
+
+        finally:
+            if use_reachy_mic:
+                try:
+                    audio_capture.reachy.media.stop_recording()
+                except Exception:
+                    pass
+
+        return np.array([], dtype=np.float32)

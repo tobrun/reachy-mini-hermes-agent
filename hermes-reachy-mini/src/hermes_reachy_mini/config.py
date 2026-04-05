@@ -34,6 +34,8 @@ class Config:
 
     # Behavior
     wake_word: str | None = None
+    wake_word_model_path: str | None = None  # path to custom .onnx/.tflite model
+    wake_word_threshold: float = 0.5         # openwakeword score threshold
     play_emotions: bool = True
     idle_animations: bool = True
     standalone_mode: bool = False  # Run without AI (echo mode for testing)
@@ -60,4 +62,6 @@ def load_config() -> Config:
         stt_backend=os.environ.get("STT_BACKEND", "whisper"),
         whisper_model=os.environ.get("WHISPER_MODEL", "base"),
         wake_word=os.environ.get("WAKE_WORD"),
+        wake_word_model_path=os.environ.get("WAKE_WORD_MODEL_PATH"),
+        wake_word_threshold=float(os.environ.get("WAKE_WORD_THRESHOLD", "0.5")),
     )

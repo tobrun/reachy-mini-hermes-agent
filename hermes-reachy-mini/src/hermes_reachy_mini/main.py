@@ -97,7 +97,22 @@ def parse_args() -> argparse.Namespace:
     # Behavior options
     parser.add_argument(
         "--wake-word",
-        help="Wake word to activate listening (e.g., 'hey reachy')",
+        help="Wake word to activate listening (e.g., 'ok_jarvis')",
+    )
+    parser.add_argument(
+        "--wake-word-model",
+        default=None,
+        help=(
+            "Path to a custom openwakeword .onnx or .tflite model file. "
+            "If not provided, a built-in model matching the wake word name is used "
+            "(e.g. 'ok_jarvis', 'hey_jarvis', 'alexa')."
+        ),
+    )
+    parser.add_argument(
+        "--wake-word-threshold",
+        type=float,
+        default=0.5,
+        help="openwakeword detection score threshold 0.0–1.0 (default: 0.5)",
     )
     parser.add_argument(
         "--no-emotions",
@@ -138,6 +153,8 @@ def create_config(args: argparse.Namespace) -> Config:
     config.stt_backend = args.stt
     config.whisper_model = args.whisper_model
     config.wake_word = args.wake_word
+    config.wake_word_model_path = args.wake_word_model
+    config.wake_word_threshold = args.wake_word_threshold
     config.play_emotions = not args.no_emotions
     config.idle_animations = not args.no_idle
     config.standalone_mode = args.standalone
@@ -276,6 +293,9 @@ def main() -> None:
     logging.info(f"STT: {config.stt_backend} ({config.whisper_model})")
     if config.wake_word:
         logging.info(f"Wake word: {config.wake_word}")
+        if config.wake_word_model_path:
+            logging.info(f"Wake word model: {config.wake_word_model_path}")
+        logging.info(f"Wake word threshold: {config.wake_word_threshold}")
 
     # Connect to Reachy before async loop — WebRTC media backend
     # needs its own event loop which conflicts with asyncio.run()
