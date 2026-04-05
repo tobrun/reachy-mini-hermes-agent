@@ -13,7 +13,7 @@ from enum import Enum, auto
 
 import numpy as np
 
-from hermes_reachy_mini.audio import AudioCapture, WakeWordDetector
+from hermes_reachy_mini.audio import AudioCapture, AudioWakeWordDetector
 from hermes_reachy_mini.config import Config
 from hermes_reachy_mini.elevenlabs import (
     elevenlabs_tts_to_temp_audio_file,
@@ -39,12 +39,13 @@ class ReachyInterface:
     Main interface connecting Reachy Mini to Hermes Agent.
 
     Handles the voice conversation loop:
-    1. Capture audio from Reachy Mini's microphone
-    2. Transcribe speech to text
-    3. Send to Hermes Agent (embedded AIAgent)
-    4. Receive response
-    5. Speak response through Reachy Mini
-    6. Animate robot during conversation
+    1. Stream audio through openwakeword until wake word detected (if configured)
+    2. Capture the command utterance
+    3. Transcribe speech to text
+    4. Send to Hermes Agent (embedded AIAgent)
+    5. Receive response
+    6. Speak response through Reachy Mini
+    7. Animate robot during conversation
     """
 
     def __init__(self, config: Config):
@@ -56,11 +57,10 @@ class ReachyInterface:
         self._agent = None
         self._stt: STTBackend | None = None
         self._audio: AudioCapture | None = None
-        self._wake_detector: WakeWordDetector | None = None
+        self._wake_detector: AudioWakeWordDetector | None = None
 
         # State
         self._running = False
-        self._conversation_active = False
 
     async def start(self) -> None:
         """Start the interface. connect_reachy() must be called before this."""
@@ -75,7 +75,11 @@ class ReachyInterface:
         self._audio = AudioCapture(self.config, self._reachy)
 
         if self.config.wake_word:
-            self._wake_detector = WakeWordDetector(self.config.wake_word)
+            self._wake_detector = AudioWakeWordDetector(
+                wake_word=self.config.wake_word,
+                model_path=self.config.wake_word_model_path,
+                threshold=self.config.wake_word_threshold,
+            )
 
         # Initialize Hermes Agent (unless standalone mode)
         if not self.config.standalone_mode:
@@ -197,16 +201,29 @@ class ReachyInterface:
 
     async def _conversation_turn(self) -> None:
         """Handle one turn of conversation."""
-        # Listen for speech
+
+        # --- Phase 1: Wake word activation ---
+        prefill: np.ndarray | None = None
+
+        if self._wake_detector is not None:
+            self.state = InterfaceState.IDLE
+            trailing = await self._wake_detector.wait_for_wake_word(self._audio)
+            if not self._running:
+                return
+            logger.info("Wake word detected!")
+            await self._play_wake_ack_animation()
+            prefill = trailing if len(trailing) > 0 else None
+
+        # --- Phase 2: Capture command ---
         self.state = InterfaceState.LISTENING
-        logger.info("Listening... (speak now)")
-        audio = await self._audio.capture_utterance()
+        logger.info("Listening for command..." if self._wake_detector else "Listening... (speak now)")
+        audio = await self._audio.capture_utterance(prefill=prefill)
 
         if audio is None:
             await asyncio.sleep(0.1)
             return
 
-        # Transcribe
+        # --- Phase 3: Transcribe ---
         self.state = InterfaceState.PROCESSING
         logger.info("Processing speech...")
         try:
@@ -223,31 +240,10 @@ class ReachyInterface:
 
         logger.info(f'You said: "{text}"')
 
-        # Check wake word if configured
-        if self._wake_detector and not self._conversation_active:
-            if not self._wake_detector.detect(text):
-                logger.info(f'Waiting for wake word "{self.config.wake_word}"...')
-                return
-            logger.info("Wake word detected!")
-
-            # Claw snap animation on activation (radians: 0.7 ~ 40 degrees)
-            if self._reachy:
-                try:
-                    self._reachy.set_target_antenna_joint_positions([0.7, -0.7])
-                    await asyncio.sleep(0.2)
-                    self._reachy.set_target_antenna_joint_positions([-0.7, 0.7])
-                    await asyncio.sleep(0.2)
-                    self._reachy.set_target_antenna_joint_positions([0.0, 0.0])
-                except Exception as e:
-                    logger.error(f"Antenna animation failed: {e}")
-
-            text = text.lower().replace(self.config.wake_word.lower(), "").strip()
-            self._conversation_active = True
-
-        if not text:
+        if not text.strip():
             return
 
-        # Get response
+        # --- Phase 4: Get AI response ---
         if self.config.standalone_mode:
             response = f"I heard you say: {text}"
         else:
@@ -282,7 +278,7 @@ class ReachyInterface:
 
         logger.info(f'Response: "{response}"')
 
-        # Speak response
+        # --- Phase 5: Speak response ---
         self.state = InterfaceState.SPEAKING
         logger.info("Speaking response...")
         await self._speak(response)
@@ -290,6 +286,18 @@ class ReachyInterface:
         # Return to idle
         self.state = InterfaceState.IDLE
         logger.info("Ready for next turn")
+
+    async def _play_wake_ack_animation(self) -> None:
+        """Play the antenna snap animation to acknowledge wake word detection."""
+        if self._reachy:
+            try:
+                self._reachy.set_target_antenna_joint_positions([0.7, -0.7])
+                await asyncio.sleep(0.2)
+                self._reachy.set_target_antenna_joint_positions([-0.7, 0.7])
+                await asyncio.sleep(0.2)
+                self._reachy.set_target_antenna_joint_positions([0.0, 0.0])
+            except Exception as e:
+                logger.debug(f"Wake ack animation failed: {e}")
 
     def connect_reachy(self) -> None:
         """Connect to Reachy Mini robot. Must be called before the async loop."""
