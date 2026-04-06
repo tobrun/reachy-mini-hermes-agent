@@ -16,9 +16,9 @@ import numpy as np
 
 from hermes_reachy_mini.audio import AudioCapture, WakeWordDetector
 from hermes_reachy_mini.config import Config
-from hermes_reachy_mini.elevenlabs import (
-    elevenlabs_tts_to_temp_audio_file,
-    load_elevenlabs_config,
+from hermes_reachy_mini.piper_tts import (
+    load_piper_config,
+    piper_tts_to_temp_audio_file,
 )
 from hermes_reachy_mini.stt import STTBackend, create_stt_backend
 
@@ -377,23 +377,22 @@ class ReachyInterface:
             logger.debug(f"Plugin bridge not available for connection sharing: {e}")
 
     async def _speak(self, text: str) -> None:
-        """Speak text through Reachy Mini using ElevenLabs TTS."""
+        """Speak text through Reachy Mini using Piper TTS."""
         clean_text = text.replace("**", "").replace("*", "").replace("`", "")
         temp_audio_path: str | None = None
         temp_wav_path: str | None = None
 
         try:
-            tts_cfg = load_elevenlabs_config()
-            logger.info("Generating speech with ElevenLabs...")
-            temp_audio_path = await elevenlabs_tts_to_temp_audio_file(
+            tts_cfg = load_piper_config()
+            logger.info("Generating speech with Piper TTS...")
+            temp_audio_path = await piper_tts_to_temp_audio_file(
                 text=clean_text,
                 config=tts_cfg,
-                voice_settings={"use_speaker_boost": True},
             )
 
             if self._reachy and self.config.reachy_media_backend != "no_media":
                 try:
-                    # Convert to 16k mono wav for Reachy playback
+                    # Resample to 16k mono wav for Reachy playback
                     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as wf:
                         temp_wav_path = wf.name
                     subprocess.run(
@@ -446,9 +445,9 @@ class ReachyInterface:
                 # Fallback: play locally
                 subprocess.run(["aplay", temp_audio_path], capture_output=True)
         except ValueError as e:
-            logger.error(f"ElevenLabs TTS configuration error: {e}")
+            logger.error(f"Piper TTS configuration error: {e}")
             logger.info(
-                "Set REACHY_ELEVENLABS_API_KEY or ELEVENLABS_API_KEY to enable speech."
+                "Set REACHY_PIPER_MODEL to the path of your Piper .onnx voice model to enable speech."
             )
             logger.info(f"[TTS] {text}")
         except Exception as e:

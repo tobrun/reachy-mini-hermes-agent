@@ -5,7 +5,7 @@ Voice-controlled AI embodiment for the [Pollen Robotics Reachy Mini](https://www
 Talk to the robot through its built-in microphone. Hermes Agent processes your speech, generates a response, and the robot speaks back while expressing itself through head movements, antenna gestures, and emotions.
 
 ```
-  Reachy Mic ──> Whisper STT ──> Hermes Agent ──> ElevenLabs TTS ──> Reachy Speaker
+  Reachy Mic ──> Whisper STT ──> Hermes Agent ──> Piper TTS ──> Reachy Speaker
                                       │
                                       ├── reachy_move_head
                                       ├── reachy_play_emotion
@@ -47,7 +47,7 @@ Emotions and dances are played via the Reachy Dashboard REST API using Pollen's 
 - **Hermes Agent** installed at `~/.hermes/hermes-agent/`
 - **Python 3.10+** (hermes venv uses 3.11)
 - **GPU** with enough VRAM for Whisper STT (~150 MB for `base` model)
-- **ElevenLabs API key** for text-to-speech
+- **Piper TTS** voice model (`.onnx` file) for text-to-speech
 
 ## Setup
 
@@ -100,10 +100,23 @@ VIRTUAL_ENV=~/.hermes/hermes-agent/venv uv pip install -e /path/to/reachy_mini
 VIRTUAL_ENV=~/.hermes/hermes-agent/venv uv pip install gst_signalling
 ```
 
-### 5. Set the ElevenLabs API key
+### 5. Download a Piper TTS voice model
+
+Download a voice model from the [Piper voices repository](https://github.com/rhasspy/piper/blob/master/VOICES.md). Each voice requires an `.onnx` model file and a matching `.onnx.json` config file.
+
+Example (English, medium quality):
 
 ```bash
-export ELEVENLABS_API_KEY=sk_your_key_here
+mkdir -p ~/.local/share/piper-voices
+cd ~/.local/share/piper-voices
+wget https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/medium/en_US-lessac-medium.onnx
+wget https://huggingface.co/rhasspy/piper-voices/resolve/v1.0.0/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json
+```
+
+Then set the model path:
+
+```bash
+export REACHY_PIPER_MODEL=~/.local/share/piper-voices/en_US-lessac-medium.onnx
 ```
 
 Add it to `~/.bashrc` for persistence.
@@ -176,7 +189,9 @@ hermes-reachy [-h] [-v] [--model MODEL] [--hermes-home HERMES_HOME]
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ELEVENLABS_API_KEY` | | ElevenLabs TTS API key |
+| `REACHY_PIPER_MODEL` | | Path to Piper TTS `.onnx` voice model file |
+| `REACHY_PIPER_SPEAKER` | | Speaker ID for multi-speaker models (default: 0) |
+| `REACHY_PIPER_CUDA` | `false` | Set to `1` to use CUDA for inference |
 | `HERMES_HOME` | `~/.hermes` | Path to hermes installation |
 | `HERMES_MODEL` | from config.yaml | Override AI model |
 | `STT_BACKEND` | `whisper` | STT engine: `whisper`, `faster-whisper`, `openai` |
